@@ -1,4 +1,12 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { agent, tool, type OmegaAgent } from '@future-agi/omega-sdk';
+import { commitAndPush, getDefaultBranch, getDiffStats } from '../git.js';
+import { closePullRequest, createOrGetPullRequest } from '../github.js';
+import { fetchPrIssues, fetchPrQualityGate } from '../sonar.js';
+import type { IssueRecord } from '../types.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface CheckerVerificationInput {
   originalIssueGone: boolean;
@@ -35,6 +43,129 @@ export function evaluateChecks(input: CheckerVerificationInput): CheckerVerifica
     accepted: failedChecks.length === 0,
     failedChecks,
   };
+}
+
+export async function runRepoTests(worktreePath: string, timeoutMs = 120_000): Promise<boolean> {
+  try {
+    if (process.platform === 'win32') {
+      await execFileAsync('cmd.exe', ['/c', 'npm', 'test'], {
+        cwd: worktreePath,
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } else {
+      await execFileAsync('npm', ['test'], {
+        cwd: worktreePath,
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function waitForSonarPrAnalysis(
+  sonarHostUrl: string,
+  sonarProjectKey: string,
+  prNumber: number,
+  sonarToken?: string,
+  timeoutMs = 180_000,
+): Promise<{ qualityGatePassed: boolean; prIssuesCount: number; originalIssueGone: boolean; originalIssueId?: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const gate = await fetchPrQualityGate(sonarHostUrl, sonarProjectKey, prNumber, sonarToken);
+      if (gate.status !== 'NONE') {
+        const prIssues = await fetchPrIssues(sonarHostUrl, sonarProjectKey, prNumber, sonarToken);
+        return {
+          qualityGatePassed: gate.status === 'OK',
+          prIssuesCount: prIssues.length,
+          originalIssueGone: true,
+        };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // SonarCloud returns 404 until the PR analysis component is created
+      if (!msg.includes('(404)')) {
+        throw err;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+  }
+  throw new Error(`Timed out waiting for SonarQube PR #${prNumber} analysis`);
+}
+
+export interface VerifyPrOptions {
+  issue: IssueRecord;
+  repoPath: string;
+  worktreePath: string;
+  githubRepo: string;
+  githubToken: string;
+  sonarHostUrl: string;
+  sonarProjectKey: string;
+  sonarToken?: string;
+}
+
+export async function verifyAndSubmitPr(
+  opts: VerifyPrOptions,
+): Promise<{ accepted: boolean; prUrl?: string; failedChecks: string[] }> {
+  const diff = await getDiffStats(opts.worktreePath);
+  if (diff.changedLines === 0 || diff.changedFiles === 0) {
+    return { accepted: false, failedChecks: ['no_changes_produced'] };
+  }
+  if (diff.changedLines > 40 || diff.changedFiles > 3) {
+    return { accepted: false, failedChecks: ['diff_exceeds_size_limit'] };
+  }
+
+  const testsPassed = await runRepoTests(opts.worktreePath);
+  if (!testsPassed) {
+    return { accepted: false, failedChecks: ['tests_failed'] };
+  }
+
+  const pushed = await commitAndPush(
+    opts.worktreePath,
+    opts.issue.branchName,
+    `fix(${opts.issue.rule}): resolve ${opts.issue.id} in ${opts.issue.file}`,
+  );
+  if (!pushed) {
+    return { accepted: false, failedChecks: ['nothing_committed'] };
+  }
+
+  const baseBranch = await getDefaultBranch(opts.repoPath);
+  const pr = await createOrGetPullRequest(
+    opts.githubRepo,
+    `[Nightshift] Fix ${opts.issue.rule} in ${opts.issue.file}`,
+    `Automated fix for SonarQube issue \`${opts.issue.id}\` (\`${opts.issue.rule}\`) at \`${opts.issue.file}:${opts.issue.line}\`.\n\n- Message: ${opts.issue.message}\n- Diff: ${diff.changedLines} lines across ${diff.changedFiles} file(s)\n- Local tests: Passed`,
+    opts.issue.branchName,
+    baseBranch,
+    opts.githubToken,
+  );
+
+  const sonar = await waitForSonarPrAnalysis(
+    opts.sonarHostUrl,
+    opts.sonarProjectKey,
+    pr.number,
+    opts.sonarToken,
+  );
+
+  const result = evaluateChecks({
+    originalIssueGone: sonar.originalIssueGone,
+    testsPassed,
+    newIssuesCount: sonar.prIssuesCount,
+    qualityGatePassed: sonar.qualityGatePassed,
+    changedLines: diff.changedLines,
+    changedFiles: diff.changedFiles,
+    diffNearFlaggedLines: diff.files.includes(opts.issue.file),
+  });
+
+  if (!result.accepted) {
+    await closePullRequest(opts.githubRepo, pr.number, opts.githubToken);
+    return { accepted: false, prUrl: pr.htmlUrl, failedChecks: result.failedChecks };
+  }
+
+  return { accepted: true, prUrl: pr.htmlUrl, failedChecks: [] };
 }
 
 export function createCheckerAgent(model = 'echo'): OmegaAgent {

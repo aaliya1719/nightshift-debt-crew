@@ -43,9 +43,23 @@ export class StateManager {
   }
 
   saveState(): void {
+    const payload = JSON.stringify(this.issues, null, 2);
     const tmpPath = `${this.stateFilePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.issues, null, 2), 'utf8');
-    fs.renameSync(tmpPath, this.stateFilePath);
+    fs.writeFileSync(tmpPath, payload, 'utf8');
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.renameSync(tmpPath, this.stateFilePath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') {
+          throw err;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+      }
+    }
+    fs.writeFileSync(this.stateFilePath, payload, 'utf8');
+    fs.rmSync(tmpPath, { force: true });
   }
 
   async recordMemory(key: string, content: string, tags: string[] = []): Promise<void> {

@@ -51,13 +51,27 @@ export async function createWorktree(
 }
 
 export async function removeWorktree(repoPath: string, worktreePath: string): Promise<void> {
+  const nodeModulesLink = path.join(worktreePath, 'node_modules');
+  try {
+    if (fs.existsSync(nodeModulesLink) && fs.lstatSync(nodeModulesLink).isSymbolicLink()) {
+      fs.unlinkSync(nodeModulesLink);
+    }
+  } catch {
+    // Ignore if already removed or inaccessible
+  }
+
   try {
     await runGit(['worktree', 'remove', '--force', worktreePath], repoPath);
   } catch {
     if (fs.existsSync(worktreePath)) {
       fs.rmSync(worktreePath, { recursive: true, force: true });
     }
+  }
+
+  try {
     await runGit(['worktree', 'prune'], repoPath);
+  } catch {
+    // Ignore prune errors during cleanup
   }
 }
 

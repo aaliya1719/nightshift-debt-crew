@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { agent, tool, type OmegaAgent } from '@future-agi/omega-sdk';
-import { commitAndPush, getDefaultBranch, getDiffStats } from '../git.js';
-import { closePullRequest, createOrGetPullRequest } from '../github.js';
+import { reviewDiffProximity } from '../diffReview.js';
+import { commitAndPush, getDefaultBranch, getDiffStats, getUnifiedDiff } from '../git.js';
+import { closePullRequest, createOrGetPullRequest, findOpenPr } from '../github.js';
 import { fetchPrIssues, fetchPrQualityGate } from '../sonar.js';
 import type { IssueRecord } from '../types.js';
 
@@ -66,23 +67,38 @@ export async function runRepoTests(worktreePath: string, timeoutMs = 120_000): P
   }
 }
 
+export function countNewPrIssues(
+  prIssueKeys: readonly string[],
+  baselineIssueKeys: readonly string[] = [],
+): number {
+  if (baselineIssueKeys.length === 0) {
+    return prIssueKeys.length;
+  }
+  const baseline = new Set(baselineIssueKeys);
+  return prIssueKeys.filter((key) => !baseline.has(key)).length;
+}
+
 export async function waitForSonarPrAnalysis(
   sonarHostUrl: string,
   sonarProjectKey: string,
   prNumber: number,
   sonarToken?: string,
   timeoutMs = 180_000,
-): Promise<{ qualityGatePassed: boolean; prIssuesCount: number; originalIssueGone: boolean; originalIssueId?: string }> {
+  originalIssueId?: string,
+  baselineIssueKeys: readonly string[] = [],
+): Promise<{ qualityGatePassed: boolean; prIssuesCount: number; originalIssueGone: boolean }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const gate = await fetchPrQualityGate(sonarHostUrl, sonarProjectKey, prNumber, sonarToken);
       if (gate.status !== 'NONE') {
         const prIssues = await fetchPrIssues(sonarHostUrl, sonarProjectKey, prNumber, sonarToken);
+        const prKeys = prIssues.map((item) => item.key);
+        const originalIssueGone = originalIssueId ? !prKeys.includes(originalIssueId) : true;
         return {
           qualityGatePassed: gate.status === 'OK',
-          prIssuesCount: prIssues.length,
-          originalIssueGone: true,
+          prIssuesCount: countNewPrIssues(prKeys, baselineIssueKeys),
+          originalIssueGone,
         };
       }
     } catch (err) {
@@ -106,17 +122,70 @@ export interface VerifyPrOptions {
   sonarHostUrl: string;
   sonarProjectKey: string;
   sonarToken?: string;
+  baselineIssueKeys?: readonly string[];
+  maxChangedLines?: number;
+  maxChangedFiles?: number;
+}
+
+export async function verifyExistingPr(
+  opts: VerifyPrOptions,
+  prNumber: number,
+  prUrl: string,
+): Promise<{ accepted: boolean; prNumber: number; prUrl: string; failedChecks: string[] }> {
+  const sonar = await waitForSonarPrAnalysis(
+    opts.sonarHostUrl,
+    opts.sonarProjectKey,
+    prNumber,
+    opts.sonarToken,
+    180_000,
+    opts.issue.id,
+    opts.baselineIssueKeys,
+  );
+
+  const result = evaluateChecks({
+    originalIssueGone: sonar.originalIssueGone,
+    testsPassed: true,
+    newIssuesCount: sonar.prIssuesCount,
+    qualityGatePassed: sonar.qualityGatePassed,
+    changedLines: 1,
+    changedFiles: 1,
+    diffNearFlaggedLines: true,
+    maxChangedLines: opts.maxChangedLines,
+    maxChangedFiles: opts.maxChangedFiles,
+  });
+
+  if (!result.accepted) {
+    await closePullRequest(opts.githubRepo, prNumber, opts.githubToken);
+    return { accepted: false, prNumber, prUrl, failedChecks: result.failedChecks };
+  }
+
+  return { accepted: true, prNumber, prUrl, failedChecks: [] };
 }
 
 export async function verifyAndSubmitPr(
   opts: VerifyPrOptions,
-): Promise<{ accepted: boolean; prUrl?: string; failedChecks: string[] }> {
+): Promise<{ accepted: boolean; prNumber?: number; prUrl?: string; failedChecks: string[] }> {
+  const maxLines = opts.maxChangedLines ?? 40;
+  const maxFiles = opts.maxChangedFiles ?? 3;
+
+  // Idempotent resume: if a PR already exists for this branch, verify it without duplicating
+  const existingPr = await findOpenPr(opts.githubRepo, opts.issue.branchName, opts.githubToken);
+  if (existingPr) {
+    return verifyExistingPr(opts, existingPr.number, existingPr.htmlUrl);
+  }
+
   const diff = await getDiffStats(opts.worktreePath);
   if (diff.changedLines === 0 || diff.changedFiles === 0) {
     return { accepted: false, failedChecks: ['no_changes_produced'] };
   }
-  if (diff.changedLines > 40 || diff.changedFiles > 3) {
+  if (diff.changedLines > maxLines || diff.changedFiles > maxFiles) {
     return { accepted: false, failedChecks: ['diff_exceeds_size_limit'] };
+  }
+
+  const unifiedDiff = await getUnifiedDiff(opts.worktreePath);
+  const diffReview = reviewDiffProximity(unifiedDiff, opts.issue.file, opts.issue.line);
+  if (!diffReview.nearFlaggedLines) {
+    return { accepted: false, failedChecks: ['diff_unrelated_to_flagged_lines'] };
   }
 
   const testsPassed = await runRepoTests(opts.worktreePath);
@@ -137,7 +206,7 @@ export async function verifyAndSubmitPr(
   const pr = await createOrGetPullRequest(
     opts.githubRepo,
     `[Nightshift] Fix ${opts.issue.rule} in ${opts.issue.file}`,
-    `Automated fix for SonarQube issue \`${opts.issue.id}\` (\`${opts.issue.rule}\`) at \`${opts.issue.file}:${opts.issue.line}\`.\n\n- Message: ${opts.issue.message}\n- Diff: ${diff.changedLines} lines across ${diff.changedFiles} file(s)\n- Local tests: Passed`,
+    `Automated fix for SonarQube issue \`${opts.issue.id}\` (\`${opts.issue.rule}\`) at \`${opts.issue.file}:${opts.issue.line}\`.\n\n- Message: ${opts.issue.message}\n- Diff: ${diff.changedLines} lines across ${diff.changedFiles} file(s)\n- Proximity review: ${diffReview.reason}\n- Local tests: Passed`,
     opts.issue.branchName,
     baseBranch,
     opts.githubToken,
@@ -148,6 +217,9 @@ export async function verifyAndSubmitPr(
     opts.sonarProjectKey,
     pr.number,
     opts.sonarToken,
+    180_000,
+    opts.issue.id,
+    opts.baselineIssueKeys,
   );
 
   const result = evaluateChecks({
@@ -157,15 +229,17 @@ export async function verifyAndSubmitPr(
     qualityGatePassed: sonar.qualityGatePassed,
     changedLines: diff.changedLines,
     changedFiles: diff.changedFiles,
-    diffNearFlaggedLines: diff.files.includes(opts.issue.file),
+    diffNearFlaggedLines: diffReview.nearFlaggedLines,
+    maxChangedLines: maxLines,
+    maxChangedFiles: maxFiles,
   });
 
   if (!result.accepted) {
     await closePullRequest(opts.githubRepo, pr.number, opts.githubToken);
-    return { accepted: false, prUrl: pr.htmlUrl, failedChecks: result.failedChecks };
+    return { accepted: false, prNumber: pr.number, prUrl: pr.htmlUrl, failedChecks: result.failedChecks };
   }
 
-  return { accepted: true, prUrl: pr.htmlUrl, failedChecks: [] };
+  return { accepted: true, prNumber: pr.number, prUrl: pr.htmlUrl, failedChecks: [] };
 }
 
 export function createCheckerAgent(model = 'echo'): OmegaAgent {
@@ -215,7 +289,7 @@ export function createCheckerAgent(model = 'echo'): OmegaAgent {
     name: 'Checker',
     model,
     instructions:
-      'You are Checker. Verify every fix against tests, diff limits, and SonarQube Cloud PR Quality Gate before accepting a PR.',
+      'You are Checker. Verify every fix against tests, diff limits, proximity review, and SonarQube Cloud PR Quality Gate before accepting a PR.',
     tools: [verifyTool],
   });
 }

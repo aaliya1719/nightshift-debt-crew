@@ -19,9 +19,18 @@ export interface IssueRecord {
   attempts: number;
   branchName: string;
   costUsd: number;
+  prNumber?: number;
   prUrl?: string;
   rejectionReason?: string;
   updatedAt: string;
+}
+
+export interface BaselineSnapshot {
+  capturedAt: string;
+  mainBranch: string;
+  openIssueCount: number;
+  openIssueKeys: string[];
+  testsPassed: boolean;
 }
 
 export interface NightshiftConfig {
@@ -35,6 +44,7 @@ export interface NightshiftConfig {
   runsDir: string;
   memoryDir: string;
   killSwitchFile: string;
+  baselineFilePath: string;
   maxChangedLines: number;
   maxChangedFiles: number;
   maxAttemptsPerIssue: number;
@@ -42,6 +52,8 @@ export interface NightshiftConfig {
   scoutModel: string;
   checkerModel: string;
   waveIntervalMinutes: number;
+  shiftDurationHours: number;
+  discordWebhookUrl?: string;
 }
 
 export interface StepLogEntry {

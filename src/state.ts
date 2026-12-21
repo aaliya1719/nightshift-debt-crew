@@ -99,7 +99,7 @@ export class StateManager {
   updateIssueStatus(
     issueId: string,
     status: IssueStatus,
-    patch: Partial<Pick<IssueRecord, 'attempts' | 'prUrl' | 'rejectionReason' | 'costUsd'>> = {},
+    patch: Partial<Pick<IssueRecord, 'attempts' | 'prNumber' | 'prUrl' | 'rejectionReason' | 'costUsd'>> = {},
   ): void {
     const issue = this.issues.find((item) => item.id === issueId);
     if (!issue) {
@@ -108,10 +108,15 @@ export class StateManager {
     issue.status = status;
     issue.updatedAt = new Date().toISOString();
     if (patch.attempts !== undefined) issue.attempts = patch.attempts;
+    if (patch.prNumber !== undefined) issue.prNumber = patch.prNumber;
     if (patch.prUrl !== undefined) issue.prUrl = patch.prUrl;
     if (patch.rejectionReason !== undefined) issue.rejectionReason = patch.rejectionReason;
     if (patch.costUsd !== undefined) issue.costUsd = patch.costUsd;
     this.saveState();
+  }
+
+  getIssue(issueId: string): IssueRecord | undefined {
+    return this.issues.find((item) => item.id === issueId);
   }
 
   getAllIssues(): readonly IssueRecord[] {

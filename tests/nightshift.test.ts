@@ -6,8 +6,11 @@ import { runAgent } from '@future-agi/omega-sdk';
 import { StateManager } from '../src/state.js';
 import { classifyRule, createScoutAgent } from '../src/agents/scout.js';
 import { buildBranchName, buildTirionPrompt, createFixerAgent } from '../src/agents/fixer.js';
-import { evaluateChecks, createCheckerAgent } from '../src/agents/checker.js';
-import { generateReport } from '../src/reporter.js';
+import { evaluateChecks, createCheckerAgent, countNewPrIssues } from '../src/agents/checker.js';
+import { generateReport, formatDiscordSummary } from '../src/reporter.js';
+import { saveBaseline, loadBaseline } from '../src/baseline.js';
+import { parseUnifiedDiffHunks, reviewDiffProximity } from '../src/diffReview.js';
+import { computeBackoffMs, runNightshiftShift } from '../src/scheduler.js';
 import type { IssueRecord } from '../src/types.js';
 
 const tempDirs: string[] = [];
@@ -179,5 +182,104 @@ describe('Nightshift Debt Crew', () => {
     expect(scoutOut.content).toBeTruthy();
     expect(fixerOut.content).toBeTruthy();
     expect(checkerOut.content).toBeTruthy();
+  });
+
+  it('parses unified diff hunks and validates proximity to flagged line', () => {
+    const nearDiff = [
+      'diff --git a/lib/utils.js b/lib/utils.js',
+      '--- a/lib/utils.js',
+      '+++ b/lib/utils.js',
+      '@@ -110,3 +110,3 @@ function parse(val) {',
+      '-  return parseFloat(val);',
+      '+  return Number.parseFloat(val);',
+    ].join('\n');
+
+    const hunks = parseUnifiedDiffHunks(nearDiff);
+    expect(hunks).toHaveLength(1);
+    expect(hunks[0]?.startLine).toBe(110);
+
+    expect(reviewDiffProximity(nearDiff, 'lib/utils.js', 111).nearFlaggedLines).toBe(true);
+    expect(reviewDiffProximity(nearDiff, 'lib/utils.js', 250).nearFlaggedLines).toBe(false);
+    expect(reviewDiffProximity(nearDiff, 'lib/other.js', 111).nearFlaggedLines).toBe(false);
+  });
+
+  it('saves and loads baseline snapshots and filters out pre-existing issues', () => {
+    const dir = makeTempDir();
+    const baselinePath = path.join(dir, 'baseline.json');
+
+    saveBaseline(baselinePath, {
+      capturedAt: '2026-12-21T10:00:00.000Z',
+      mainBranch: 'master',
+      openIssueCount: 2,
+      openIssueKeys: ['OLD-1', 'OLD-2'],
+      testsPassed: true,
+    });
+
+    const loaded = loadBaseline(baselinePath);
+    expect(loaded?.mainBranch).toBe('master');
+    expect(loaded?.testsPassed).toBe(true);
+
+    expect(countNewPrIssues(['OLD-1', 'NEW-1'], loaded?.openIssueKeys)).toBe(1);
+    expect(countNewPrIssues(['OLD-1', 'OLD-2'], loaded?.openIssueKeys)).toBe(0);
+  });
+
+  it('truncates long Discord report payloads safely', () => {
+    const shortMsg = 'Nightshift OK';
+    expect(formatDiscordSummary(shortMsg)).toBe(shortMsg);
+
+    const longMsg = 'A'.repeat(2500);
+    const formatted = formatDiscordSummary(longMsg);
+    expect(formatted.length).toBeLessThanOrEqual(1900);
+    expect(formatted).toContain('truncated');
+  });
+
+  it('runs scheduler waves with backoff and stops on kill switch or max waves', async () => {
+    const dir = makeTempDir();
+    const stateFilePath = path.join(dir, 'state.json');
+    const runsDir = path.join(dir, 'runs');
+    const killSwitchFile = path.join(dir, 'STOP_NIGHTSHIFT');
+
+    expect(computeBackoffMs(1, 1000, 10000)).toBe(1000);
+    expect(computeBackoffMs(3, 1000, 10000)).toBe(4000);
+    expect(computeBackoffMs(10, 1000, 10000)).toBe(10000);
+
+    let waveCalls = 0;
+    let completeCalled = false;
+    const maxWavesResult = await runNightshiftShift({
+      shiftDurationHours: 1,
+      waveIntervalMinutes: 1,
+      killSwitchFile,
+      dailyBudgetUsd: 5,
+      maxWaves: 2,
+      stateFilePath,
+      runsDir,
+      sleepFn: async () => undefined,
+      runWave: async () => {
+        waveCalls += 1;
+      },
+      onShiftComplete: async () => {
+        completeCalled = true;
+      },
+    });
+    expect(maxWavesResult.wavesCompleted).toBe(2);
+    expect(maxWavesResult.stoppedReason).toBe('max_waves');
+    expect(waveCalls).toBe(2);
+    expect(completeCalled).toBe(true);
+
+    fs.writeFileSync(killSwitchFile, 'stop', 'utf8');
+    const killResult = await runNightshiftShift({
+      shiftDurationHours: 1,
+      waveIntervalMinutes: 1,
+      killSwitchFile,
+      dailyBudgetUsd: 5,
+      stateFilePath,
+      runsDir,
+      sleepFn: async () => undefined,
+      runWave: async () => {
+        waveCalls += 1;
+      },
+    });
+    expect(killResult.stoppedReason).toBe('kill_switch');
+    expect(killResult.wavesCompleted).toBe(0);
   });
 });

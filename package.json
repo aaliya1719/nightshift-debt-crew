@@ -7,6 +7,7 @@
   "scripts": {
     "build": "tsc",
     "start": "tsx src/index.ts",
+    "shift": "tsx src/index.ts --shift",
     "lint": "eslint .",
     "test": "vitest run"
   },

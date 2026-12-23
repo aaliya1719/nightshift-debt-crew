@@ -42,6 +42,11 @@ An autonomous, crash-safe **Omega** multi-agent team built with **Tirion** that 
    npm run shift
    ```
 
+## AI Tools & Models Used
+
+- **Tirion (Sonar):** Primary coding agent used to scaffold the repository and perform every automated code edit via `tirion --prompt`.
+- **Model Backends:** `gemini-3.5-flash-lite` (Google AI Studio) as Tirion's primary model, with `gpt-4.1` (GitHub Copilot) as the automatic `429` fallback.
+
 ## License
 
 MIT
